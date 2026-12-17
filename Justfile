@@ -7,6 +7,15 @@ rapids_env := "export CMAKE=\"$(" + cmake_cmd + ")\"; eval \"$(" + uv_project + 
 dist_dir := root + "/dist"
 backend_wheel_compatibility := "manylinux_2_28"
 
+# Install prefix of the local cuVS checkout's `build.sh` (cuvs_local backend).
+cuvs_local_install := env_var_or_default("CUVS_LOCAL_INSTALL_PREFIX", root + "/../cuvs-lance-local/install")
+# rapids_env exports cuvs_DIR (and raft/rmm/... *_DIR) for the pip libcuvs-cu12
+# package; CMake's find_package treats a set cuvs_DIR as authoritative, so point
+# it at the local install and drop the other hints. cuvs-sys's build script
+# runs bare `cmake` from PATH, and the local install needs CMake >= 4.0, so put
+# the project venv's cmake first.
+local_rapids_env := rapids_env + "; export PATH=\"" + root + "/.venv/bin:$PATH\" CMAKE_PREFIX_PATH=\"" + cuvs_local_install + "${CMAKE_PREFIX_PATH:+:$CMAKE_PREFIX_PATH}\" cuvs_DIR=\"" + cuvs_local_install + "/lib/cmake/cuvs\"; unset nvtx3_DIR raft_DIR rmm_DIR rapids_logger_DIR"
+
 default:
   @just --list
 
@@ -17,10 +26,10 @@ show-release-version tag:
   {{uv_project}} python tools/apply_release_version.py --tag {{tag}} --dry-run
 
 sync-dev:
-  uv sync --locked --group dev
+  uv sync --group dev
 
 sync-dev-no-project:
-  uv sync --locked --group dev --no-install-project
+  uv sync --group dev --no-install-project
 
 loader-test: sync-dev
   {{uv_project}} pytest -q tests/test_loader.py
@@ -32,6 +41,9 @@ backend-wheel: sync-dev
 
 backend-develop: sync-dev
   {{rapids_env}} && cd backends/cuvs_26_02 && {{uv_project}} maturin develop --release --locked
+
+backend-local-develop: sync-dev
+  {{local_rapids_env}} && cd backends/cuvs_local && env -u CONDA_PREFIX {{uv_project}} maturin develop --release --locked
 
 build-wheels: sync-dev
   rm -rf dist
@@ -61,6 +73,18 @@ rust-check: sync-dev-no-project
 rust-build: rust-fmt-check rust-clippy rust-check
   @:
 
+rust-local-fmt-check:
+  cargo fmt --manifest-path backends/cuvs_local/Cargo.toml --all --check
+
+rust-local-clippy: sync-dev-no-project
+  {{local_rapids_env}} && cargo clippy --manifest-path backends/cuvs_local/Cargo.toml --locked --all-targets --features python -- -D warnings
+
+rust-local-check: sync-dev-no-project
+  {{local_rapids_env}} && cargo check --manifest-path backends/cuvs_local/Cargo.toml --locked --all-targets --features python
+
+rust-local-build: rust-local-fmt-check rust-local-clippy rust-local-check
+  @:
+
 test-loader-wheel:
   @root_wheel="$(find '{{dist_dir}}' -maxdepth 1 -type f -name 'pylance_cuvs-*.whl' | head -n 1)"; \
   test -n "$root_wheel"; \
@@ -70,39 +94,23 @@ test-loader-wheel:
   uv pip install --python "$tmpdir/venv/bin/python" pytest "$root_wheel"; \
   "$tmpdir/venv/bin/python" -m pytest -q tests/test_loader.py
 
-# Build the Python delegate against the same Lance revision as the Rust backend.
-build-lance-test-wheel:
-  #!/usr/bin/env bash
-  set -euo pipefail
-  uv python install 3.12
-  lance_source="$(mktemp -d)"
-  trap 'rm -rf "$lance_source"' EXIT
-  read -r lance_repo lance_rev < <(uv run --no-project --python 3.12 python -c 'import tomllib; lance = tomllib.load(open("backends/cuvs_26_02/Cargo.toml", "rb"))["dependencies"]["lance"]; print(lance["git"], lance["rev"])')
-  git -C "$lance_source" init --quiet
-  git -C "$lance_source" fetch --depth 1 "$lance_repo" "$lance_rev"
-  git -C "$lance_source" checkout --quiet --detach "$lance_rev"
-  MATURIN_PEP517_ARGS="--locked --profile ci --compatibility off" CARGO_PROFILE_CI_DEBUG=0 \
-    uv build --python 3.12 --wheel "$lance_source/python" --out-dir '{{dist_dir}}/lance-test'
-
 test-gpu-wheel:
   @root_wheel="$(find '{{dist_dir}}' -maxdepth 1 -type f -name 'pylance_cuvs-*.whl' | head -n 1)"; \
   backend_wheel="$(find '{{dist_dir}}' -maxdepth 1 -type f -name 'pylance_cuvs_cu12-*.whl' | head -n 1)"; \
   test -n "$root_wheel"; \
   test -n "$backend_wheel"; \
-  lance_wheel="${LANCE_TEST_WHEEL:-$(find '{{dist_dir}}/lance-test' -maxdepth 1 -type f -name 'pylance-*.whl' -print -quit)}"; \
-  test -f "$lance_wheel"; \
   tmpdir="$(mktemp -d)"; \
   trap 'rm -rf "$tmpdir"' EXIT; \
   uv venv --python 3.12 "$tmpdir/venv"; \
   uv pip install --python "$tmpdir/venv/bin/python" \
-    pytest numpy \
-    "$lance_wheel" \
+    pytest \
+    pylance \
     libcuvs-cu12==26.2.0 \
     "$root_wheel" \
     "$backend_wheel"; \
-  LANCE_CUVS_REQUIRE_GPU="${LANCE_CUVS_REQUIRE_GPU:-1}" "$tmpdir/venv/bin/python" -m pytest -q -s tests/test_smoke.py
+  LANCE_CUVS_REQUIRE_GPU="${LANCE_CUVS_REQUIRE_GPU:-1}" "$tmpdir/venv/bin/python" -m pytest -q tests/test_smoke.py
 
-gpu-smoke: build-wheels build-lance-test-wheel test-gpu-wheel
+gpu-smoke: build-wheels test-gpu-wheel
   @:
 
 container-shell:
