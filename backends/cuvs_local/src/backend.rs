@@ -5,8 +5,9 @@ use crate::cuda::Resources;
 use crate::cuda::{
     CudaEvent, CudaStream, CuvsIvfPqIndex, DeviceGuard, DeviceTensor, HostTensorView,
     PinnedHostBuffer, check_cuvs, copy_tensor_to_host_f32_2d, copy_tensor_to_host_f32_3d,
-    create_index_params, current_device, destroy_index_params, enable_rmm_pool_from_env,
-    ivf_centroids_from_host, make_tensor_view, matrix_from_vectors, pq_codebook_from_host,
+    create_index_params, current_device, destroy_index_params, enable_pinned_pool_from_env,
+    enable_rmm_pool_from_env, ivf_centroids_from_host, make_tensor_view, matrix_from_vectors,
+    pq_codebook_from_host,
 };
 use arrow::compute::filter;
 use arrow_array::cast::AsArray;
@@ -394,6 +395,7 @@ pub async fn train_ivf_pq(
 
     let device = current_device()?;
     enable_rmm_pool_from_env(device)?;
+    enable_pinned_pool_from_env(device)?;
     let compute_stream = CudaStream::try_new(device)?;
     let resources = Resources::new()?;
     resources
@@ -688,6 +690,7 @@ async fn transform_batches(
 ) -> Result<()> {
     let device = trained.compute_stream.device();
     let _device = DeviceGuard::select(device)?;
+    enable_pinned_pool_from_env(device)?;
     let mut buffers = TransformBuffers {
         copy_stream: CudaStream::try_new(device)?,
         slots: Vec::new(),

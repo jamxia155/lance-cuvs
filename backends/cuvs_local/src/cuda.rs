@@ -41,8 +41,6 @@ unsafe extern "C" {
     ) -> CudaError;
     fn cudaMallocAsync(ptr: *mut *mut c_void, size: usize, stream: RawStream) -> CudaError;
     fn cudaFreeAsync(ptr: *mut c_void, stream: RawStream) -> CudaError;
-    fn cudaMallocHost(ptr: *mut *mut c_void, size: usize) -> CudaError;
-    fn cudaFreeHost(ptr: *mut c_void) -> CudaError;
     fn cudaMemcpy2DAsync(
         dst: *mut c_void,
         dpitch: usize,
@@ -369,25 +367,29 @@ impl<T: DlElement> Drop for DeviceTensor<T> {
     }
 }
 
+/// Pinned host memory from `cuvsRMMHostAlloc`: carved from the pinned pool when
+/// `LANCE_CUVS_PINNED_POOL_GIB` enabled one (see [`enable_pinned_pool_from_env`]),
+/// otherwise one `cudaHostAlloc` per buffer.
 pub(crate) struct PinnedHostBuffer<T> {
     ptr: *mut T,
     len: usize,
+    bytes: usize,
 }
 
 impl<T: DlElement> PinnedHostBuffer<T> {
     pub(crate) fn try_new(len: usize) -> Result<Self> {
         let bytes = tensor_bytes::<T>(&[len])?;
         let mut raw = ptr::null_mut();
-        check_cuda(
-            unsafe { cudaMallocHost(&mut raw, bytes) },
-            "allocate pinned host buffer",
+        check_cuvs(
+            unsafe { cuvs_sys::cuvsRMMHostAlloc(&mut raw, bytes) },
+            "allocate pinned host buffer (is LANCE_CUVS_PINNED_POOL_GIB large enough?)",
         )?;
         let ptr = raw.cast::<T>();
         // Initialize the allocation before creating typed slices.
         for offset in 0..len {
             unsafe { ptr.add(offset).write(T::default()) };
         }
-        Ok(Self { ptr, len })
+        Ok(Self { ptr, len, bytes })
     }
 
     fn check_len(&self, len: usize) -> Result<()> {
@@ -411,7 +413,7 @@ impl<T: DlElement> PinnedHostBuffer<T> {
 
 impl<T> Drop for PinnedHostBuffer<T> {
     fn drop(&mut self) {
-        let _ = unsafe { cudaFreeHost(self.ptr.cast()) };
+        let _ = unsafe { cuvs_sys::cuvsRMMHostFree(self.ptr.cast(), self.bytes) };
     }
 }
 
@@ -589,6 +591,101 @@ pub(crate) fn enable_rmm_pool_from_env(device: i32) -> Result<()> {
     Ok(())
 }
 
+/// Parses `LANCE_CUVS_PINNED_POOL_GIB`: `max` or `initial,max`, in GiB (fractions
+/// allowed), returning both sizes in bytes (multiples of 256, as cuVS requires).
+fn parse_pinned_pool_config(config: &str) -> std::result::Result<(usize, usize), String> {
+    let (initial, max) = config.split_once(',').unwrap_or((config, config));
+    let parse = |value: &str| {
+        value
+            .trim()
+            .parse::<f64>()
+            .ok()
+            .filter(|gib| gib.is_finite() && *gib >= 0.0)
+            .map(|gib| ((gib * (1u64 << 30) as f64) as usize) & !255)
+    };
+    match (parse(initial), parse(max)) {
+        (Some(initial), Some(max)) if max > 0 && initial <= max => Ok((initial, max)),
+        _ => Err(format!(
+            "invalid LANCE_CUVS_PINNED_POOL_GIB '{config}': expected a size or initial,max sizes in GiB with 0 <= initial <= max and max > 0"
+        )),
+    }
+}
+
+/// Enables cuVS's pinned host pool (`cuvsRMMPinnedHostPoolEnable`, cuVS #3144)
+/// when `LANCE_CUVS_PINNED_POOL_GIB` is set; without it pinned buffers are
+/// allocated one `cudaHostAlloc` at a time. The pool is process-wide and belongs
+/// to the device current at the first call, so this assumes a single GPU. It is
+/// enabled once: cuVS refuses to (re)enable it while any `cuvsRMMHostAlloc`
+/// allocation is outstanding, and exhausting it makes later allocations fail
+/// rather than fall back, so size it for every pinned buffer alive at once.
+pub(crate) fn enable_pinned_pool_from_env(device: i32) -> Result<()> {
+    static RESULT: OnceLock<std::result::Result<(), String>> = OnceLock::new();
+    RESULT
+        .get_or_init(|| {
+            let Ok(value) = std::env::var("LANCE_CUVS_PINNED_POOL_GIB") else {
+                return Ok(());
+            };
+            let (initial, max) = parse_pinned_pool_config(&value)?;
+            let _device = DeviceGuard::select(device).map_err(|error| error.to_string())?;
+            check_cuvs(
+                unsafe { cuvs_sys::cuvsRMMPinnedHostPoolEnable(initial, max) },
+                "enable the pinned host pool",
+            )
+            .map_err(|error| error.to_string())?;
+            log::info!("cuVS pinned host pool enabled: initial {initial} B, max {max} B");
+            Ok(())
+        })
+        .clone()
+        .map_err(Error::invalid_input)
+}
+
+/// How cuVS assigns vectors to cluster centers (cuVS #3212), from
+/// `LANCE_CUVS_ASSIGNMENT`: `exhaustive` (default, an exact scan of the centers)
+/// or `ivf` (approximate, through an IVF-Flat index over the centers). For `ivf`,
+/// `LANCE_CUVS_ASSIGNMENT_N_LISTS`, `_N_PROBES` and `_KMEANS_N_ITERS` override
+/// the cuVS defaults (0 or unset keeps them).
+struct AssignmentConfig {
+    kind: cuvs_sys::cuvsIvfPqAssignmentKind,
+    n_lists: u32,
+    n_probes: u32,
+    kmeans_n_iters: u32,
+}
+
+impl AssignmentConfig {
+    fn from_env() -> Result<Self> {
+        let number = |name: &str| -> Result<u32> {
+            match std::env::var(name) {
+                Err(_) => Ok(0),
+                Ok(value) => value.trim().parse::<u32>().map_err(|_| {
+                    Error::invalid_input(format!(
+                        "invalid {name} '{value}': expected a non-negative integer"
+                    ))
+                }),
+            }
+        };
+        let kind = match std::env::var("LANCE_CUVS_ASSIGNMENT") {
+            Err(_) => cuvs_sys::cuvsIvfPqAssignmentKind::CUVS_IVF_PQ_ASSIGNMENT_EXHAUSTIVE,
+            Ok(value) => match value.trim().to_ascii_lowercase().as_str() {
+                "" | "exhaustive" => {
+                    cuvs_sys::cuvsIvfPqAssignmentKind::CUVS_IVF_PQ_ASSIGNMENT_EXHAUSTIVE
+                }
+                "ivf" => cuvs_sys::cuvsIvfPqAssignmentKind::CUVS_IVF_PQ_ASSIGNMENT_IVF,
+                other => {
+                    return Err(Error::invalid_input(format!(
+                        "invalid LANCE_CUVS_ASSIGNMENT '{other}': expected exhaustive or ivf"
+                    )));
+                }
+            },
+        };
+        Ok(Self {
+            kind,
+            n_lists: number("LANCE_CUVS_ASSIGNMENT_N_LISTS")?,
+            n_probes: number("LANCE_CUVS_ASSIGNMENT_N_PROBES")?,
+            kmeans_n_iters: number("LANCE_CUVS_ASSIGNMENT_KMEANS_N_ITERS")?,
+        })
+    }
+}
+
 fn cuvs_distance_type(metric_type: DistanceType) -> Result<cuvs_sys::cuvsDistanceType> {
     match metric_type {
         DistanceType::L2 => Ok(cuvs_sys::cuvsDistanceType::L2Expanded),
@@ -609,6 +706,7 @@ pub(crate) fn create_index_params(
     num_bits: usize,
 ) -> Result<cuvs_sys::cuvsIvfPqIndexParams_t> {
     let metric = cuvs_distance_type(metric_type)?;
+    let assignment = AssignmentConfig::from_env()?;
     let mut params = ptr::null_mut();
     check_cuvs(
         unsafe { cuvs_sys::cuvsIvfPqIndexParamsCreate(&mut params) },
@@ -629,6 +727,10 @@ pub(crate) fn create_index_params(
         (*params).conservative_memory_allocation = false;
         (*params).max_train_points_per_pq_code = sample_rate as u32;
         (*params).codes_layout = cuvs_sys::cuvsIvfPqListLayout::CUVS_IVF_PQ_LIST_LAYOUT_FLAT;
+        (*params).assignment_kind = assignment.kind;
+        (*params).assignment_n_lists = assignment.n_lists;
+        (*params).assignment_n_probes = assignment.n_probes;
+        (*params).assignment_kmeans_n_iters = assignment.kmeans_n_iters;
     }
     Ok(params)
 }
@@ -800,4 +902,26 @@ pub(crate) fn pq_codebook_from_host(
         Float32Array::from(flattened),
         subvector_dim as i32,
     )?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pinned_pool_config_accepts_a_max_or_initial_and_max() {
+        let gib = 1usize << 30;
+        assert_eq!(parse_pinned_pool_config("4").unwrap(), (4 * gib, 4 * gib));
+        assert_eq!(
+            parse_pinned_pool_config("1, 2.5").unwrap(),
+            (gib, 2 * gib + gib / 2)
+        );
+    }
+
+    #[test]
+    fn pinned_pool_config_rejects_bad_sizes() {
+        for bad in ["", "x", "0", "3,2", "-1", "nan"] {
+            assert!(parse_pinned_pool_config(bad).is_err(), "{bad:?}");
+        }
+    }
 }
