@@ -13,6 +13,7 @@
 
 mod backend;
 mod cuda;
+mod lance_hooks;
 #[cfg(feature = "python")]
 mod python;
 

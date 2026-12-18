@@ -9,6 +9,7 @@ use crate::cuda::{
     enable_rmm_pool_from_env, ivf_centroids_from_host, make_tensor_view, matrix_from_vectors,
     pq_codebook_from_host,
 };
+use crate::lance_hooks;
 use arrow::compute::filter;
 use arrow_array::cast::AsArray;
 use arrow_array::types::Float32Type;
@@ -575,6 +576,9 @@ struct HostSlot {
     labels: PinnedHostBuffer<u32>,
     codes: PinnedHostBuffer<u8>,
     row_ids: Option<ArrayRef>,
+    /// The batch whose values were handed to the H2D copy in place (they lie in a pinned
+    /// Lance loan). It keeps the loan alive until `drain` has seen the copy complete.
+    held: Option<FixedSizeListArray>,
     output_pending: bool,
 }
 
@@ -597,11 +601,21 @@ impl HostSlot {
             .values()
             .as_primitive::<Float32Type>()
             .values();
-        // Arrow slices can share pages. Pinning those ranges independently can
-        // leave a transfer partly registered, which CUDA rejects. Each slot
-        // owns a fully pinned staging buffer through H2D completion.
-        let input = self.input.prefix_mut(values.len())?;
-        input.copy_from_slice(values);
+        // Values that lie in a pinned Lance loan go to the H2D copy as they are; the slot
+        // holds the batch until the copy is done. Other arrow slices can share pages, and
+        // pinning those ranges independently can leave a transfer partly registered, which
+        // CUDA rejects, so they are copied into this slot's fully pinned staging buffer.
+        let in_place = lance_hooks::is_pinned(values);
+        lance_hooks::note_staged(in_place);
+        let input: &[f32] = if in_place {
+            self.held = Some(batch.vectors);
+            let held = self.held.as_ref().expect("held was just set");
+            held.values().as_primitive::<Float32Type>().values()
+        } else {
+            let input = self.input.prefix_mut(values.len())?;
+            input.copy_from_slice(values);
+            input
+        };
         let result = device
             .input
             .copy_from_host_async(copy_stream.raw(), input)
@@ -652,6 +666,7 @@ impl HostSlot {
 
     fn drain(&mut self, code_width: usize) -> Result<RecordBatch> {
         self.output_ready.synchronize()?;
+        self.held = None;
         self.output_pending = false;
         let row_ids = self.row_ids.take().expect("output was queued");
         let rows = row_ids.len();
@@ -734,6 +749,7 @@ async fn transform_batches(
                         labels: PinnedHostBuffer::try_new(batch_size)?,
                         codes: PinnedHostBuffer::try_new(code_capacity)?,
                         row_ids: None,
+                        held: None,
                         output_pending: false,
                     });
                 }
@@ -820,6 +836,7 @@ pub async fn assign_ivf_pq_to_artifact(
             trained.dimension
         )));
     }
+    lance_hooks::install_from_env(trained.compute_stream.device())?;
     let code_width = trained.pq_code_width();
     let artifact = PartitionArtifactBuilder::try_new(
         artifact_uri,
@@ -855,6 +872,10 @@ pub async fn assign_ivf_pq_to_artifact(
                 .map_err(|error| Error::io(format!("cuVS append task failed: {error}")))?
         },
     )?;
+    let (in_place, copied) = lance_hooks::staged_counts();
+    log::info!("cuVS transform staged {in_place} batches in place and {copied} by copy");
+    let (reads, decodes, declined) = lance_hooks::loan_counts();
+    log::info!("Lance loans: {reads} read, {decodes} decode, {declined} declined");
     // Only publish the manifest after every stage has completed successfully.
     // Lance receives the model separately as Arrow arrays.
     artifact.finish("", None).await
