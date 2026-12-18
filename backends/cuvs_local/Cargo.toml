@@ -22,7 +22,7 @@ arrow-schema = "59.2.0"
 arrow-pyarrow = { version = "59.2.0", optional = true }
 # The local cuVS checkout (`../../../cuvs-lance-local`, branch
 # `lance-integration-main-3144-3212-3148`: NVIDIA/cuvs main plus the open PRs
-# #3144, #3212 and #3148), not a published release. cuvs-sys's build script
+# #3144, #3212, #3148, #3216 and #3218), not a published release. cuvs-sys's build script
 # finds the matching libcuvs_c through CMake `find_package(cuvs)`, so that
 # checkout must be built and installed first (INSTALL_PREFIX=install) and be
 # found first on CMAKE_PREFIX_PATH / cuvs_DIR. Only cuvs-sys is used: the

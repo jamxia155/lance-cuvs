@@ -686,6 +686,27 @@ impl AssignmentConfig {
     }
 }
 
+/// The kernel cuVS uses to PQ-encode vectors in `transform` (cuVS #3216, #3218), from
+/// `LANCE_CUVS_ENCODE_BACKEND`: `baseline` (default), `simt`, `tensor` or `tensor3`.
+/// The alternatives need `pq_bits == 8` and per-subspace codebooks; `simt` needs
+/// `pq_len` in 1..=32 and the tensor backends `pq_len` in {8, 16, 24, 32}.
+/// `cuvsIvfPqBuild` fails if the index cannot use the requested backend.
+fn encode_backend_from_env() -> Result<cuvs_sys::cuvsIvfPqEncodeBackend> {
+    use cuvs_sys::cuvsIvfPqEncodeBackend as Backend;
+    match std::env::var("LANCE_CUVS_ENCODE_BACKEND") {
+        Err(_) => Ok(Backend::CUVS_IVF_PQ_ENCODE_BACKEND_BASELINE),
+        Ok(value) => match value.trim().to_ascii_lowercase().as_str() {
+            "" | "baseline" => Ok(Backend::CUVS_IVF_PQ_ENCODE_BACKEND_BASELINE),
+            "simt" => Ok(Backend::CUVS_IVF_PQ_ENCODE_BACKEND_SIMT),
+            "tensor" => Ok(Backend::CUVS_IVF_PQ_ENCODE_BACKEND_TENSOR),
+            "tensor3" => Ok(Backend::CUVS_IVF_PQ_ENCODE_BACKEND_TENSOR3),
+            other => Err(Error::invalid_input(format!(
+                "invalid LANCE_CUVS_ENCODE_BACKEND '{other}': expected baseline, simt, tensor or tensor3"
+            ))),
+        },
+    }
+}
+
 fn cuvs_distance_type(metric_type: DistanceType) -> Result<cuvs_sys::cuvsDistanceType> {
     match metric_type {
         DistanceType::L2 => Ok(cuvs_sys::cuvsDistanceType::L2Expanded),
@@ -707,6 +728,7 @@ pub(crate) fn create_index_params(
 ) -> Result<cuvs_sys::cuvsIvfPqIndexParams_t> {
     let metric = cuvs_distance_type(metric_type)?;
     let assignment = AssignmentConfig::from_env()?;
+    let encode_backend = encode_backend_from_env()?;
     let mut params = ptr::null_mut();
     check_cuvs(
         unsafe { cuvs_sys::cuvsIvfPqIndexParamsCreate(&mut params) },
@@ -731,6 +753,7 @@ pub(crate) fn create_index_params(
         (*params).assignment_n_lists = assignment.n_lists;
         (*params).assignment_n_probes = assignment.n_probes;
         (*params).assignment_kmeans_n_iters = assignment.kmeans_n_iters;
+        (*params).encode_backend = encode_backend;
     }
     Ok(params)
 }
