@@ -36,6 +36,7 @@ futures = "0.3"
 lance = { path = "../../../lance-dev/rust/lance" }
 lance-arrow = { path = "../../../lance-dev/rust/lance-arrow" }
 lance-core = { path = "../../../lance-dev/rust/lance-core" }
+lance-encoding = { path = "../../../lance-dev/rust/lance-encoding" }
 lance-index = { path = "../../../lance-dev/rust/lance-index" }
 lance-io = { path = "../../../lance-dev/rust/lance-io" }
 lance-linalg = { path = "../../../lance-dev/rust/lance-linalg" }
