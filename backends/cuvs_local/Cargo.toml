@@ -31,8 +31,9 @@ cuvs-sys = { path = "../../../cuvs-lance-local/rust/cuvs-sys" }
 env_logger = { version = "0.11", optional = true }
 futures = "0.3"
 # Path dependencies on the sibling `lance-dev` checkout (branch
-# `dev/refresh-on-lance-12827-2026-12`, based on the Lance rev that
-# `cuvs_26_02` pins). Machine-specific: never upstream this crate.
+# `dev/refresh-2026-12`: lance main at 828054d92 or later, which carries
+# #12976 (allocator hooks) and #13050 (merge_write_pipeline_depth)).
+# Machine-specific: never upstream this crate.
 lance = { path = "../../../lance-dev/rust/lance" }
 lance-arrow = { path = "../../../lance-dev/rust/lance-arrow" }
 lance-core = { path = "../../../lance-dev/rust/lance-core" }
