@@ -29,6 +29,7 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 use std::ops::Range;
 use std::sync::Arc;
+use std::time::Instant;
 use tokio::sync::mpsc;
 use tokio_util::task::AbortOnDropHandle;
 
@@ -362,6 +363,7 @@ pub async fn train_ivf_pq(
     num_bits: usize,
     filter_nan: bool,
 ) -> Result<TrainedIvfPqIndex> {
+    let train_start = Instant::now();
     if num_bits != 8 {
         return Err(Error::not_supported(
             "cuVS IVF_PQ currently supports only num_bits=8",
@@ -385,9 +387,14 @@ pub async fn train_ivf_pq(
         }
     }
     let sample_rows = num_partitions.saturating_mul(sample_rate).max(256 * 256);
+    let sample_start = Instant::now();
     let mut sample =
         sample_training_matrix(dataset, column, dimension, sample_rows, filter_nan).await?;
     let rows = sample.len() / dimension;
+    log::info!(
+        "cuVS train sample time: {:.3}s rows={rows}",
+        sample_start.elapsed().as_secs_f64()
+    );
     if rows == 0 {
         return Err(Error::invalid_input(
             "cuVS training requires at least one non-null training vector",
@@ -412,12 +419,14 @@ pub async fn train_ivf_pq(
         num_bits,
     )?;
     let mut tensor = HostTensorView::try_new::<f32>(&[rows, dimension], sample.as_mut_ptr().cast());
+    let build_start = Instant::now();
     let built = check_cuvs(
         unsafe { cuvs_sys::cuvsIvfPqBuild(resources.0, params, tensor.as_mut_ptr(), index.raw) },
         "build IVF_PQ index",
     );
     destroy_index_params(params);
     compute_stream.synchronize()?;
+    let build_time = build_start.elapsed();
     built?;
     drop(sample);
 
@@ -437,6 +446,13 @@ pub async fn train_ivf_pq(
     let (values, shape) = copy_tensor_to_host_f32_3d(&resources, pq_centers.tensor())?;
     let pq_codebook = pq_codebook_from_host(values, shape, num_sub_vectors, dimension, num_bits)?;
 
+    // The whole training phase (Lance's train_ivf + train_quantizer): sampling,
+    // NaN filtering, cuvsIvfPqBuild, and reading the centroids and codebook back.
+    log::info!(
+        "phase train_ivf+train_quantizer (lance-cuvs backend: train_ivf_pq): {:.3}s, of which cuvsIvfPqBuild {:.3}s",
+        train_start.elapsed().as_secs_f64(),
+        build_time.as_secs_f64()
+    );
     Ok(TrainedIvfPqIndex {
         index,
         resources,
@@ -824,6 +840,7 @@ pub async fn assign_ivf_pq_to_artifact(
     filter_nan: bool,
     storage_options: Option<&HashMap<String, String>>,
 ) -> Result<Vec<String>> {
+    let artifact_start = Instant::now();
     if batch_size == 0 {
         return Err(Error::invalid_input(
             "cuVS batch_size must be greater than zero",
@@ -878,7 +895,15 @@ pub async fn assign_ivf_pq_to_artifact(
     log::info!("Lance loans: {reads} read, {decodes} decode, {declined} declined");
     // Only publish the manifest after every stage has completed successfully.
     // Lance receives the model separately as Arrow arrays.
-    artifact.finish("", None).await
+    let files = artifact.finish("", None).await?;
+    // The whole shuffle phase (partition artifact build): builder setup,
+    // scan/transform/append, and the artifact writers' final flush.
+    log::info!(
+        "phase shuffle (lance-cuvs backend: assign_ivf_pq_to_artifact): {:.3}s files={}",
+        artifact_start.elapsed().as_secs_f64(),
+        files.len()
+    );
+    Ok(files)
 }
 
 /// Execute training and artifact generation as one backend build request.
