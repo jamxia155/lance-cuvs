@@ -1,0 +1,215 @@
+# Handoff (2026-12-21): GPU IVF_PQ build with lance + lance-cuvs + cuVS dev trees
+
+Written for a session with no project memory on a different node. Everything here was
+observed on one H100 node; items marked UNVERIFIED were not checked.
+
+## 1. Goal
+
+Reproduce, with current upstream-based dev trees, an old prototype run that built an
+IVF_PQ index on a 1B-row, 2048-dim float32 dataset in 901 s (32768 partitions, cosine,
+256 sub-vectors, 8 bits, sample rate 256, H200 node; CPU baseline 5720 s). The prototype
+used lance/lance-cuvs/cuVS branches that were later split into upstream PRs. This session
+refreshed the dev trees on current upstream and measured a 15M-row dataset.
+Nothing is filed on GitHub as a PR; the work is on personal forks (section 3).
+
+## 2. Machine requirements
+
+- Linux (Ubuntu 24.04), root in a container, one NVIDIA GPU of sm_90 (H100/H200). The cuVS
+  build in section 4 uses `--gpu-arch="90-real"`; other GPUs need another arch.
+- CUDA 13.4 toolchain (comes from a conda env, section 4) and a driver that supports it.
+- About 250 GiB RAM (a 24 GiB pinned host pool is used), a fast local disk with about 300
+  GB free for a 119 GB dataset copy plus the index. Use a local path, not NFS, for runs.
+- No python3 on the original system; maturin/uv/conda provide Python 3.12 in a venv.
+
+## 3. Source (all pushed; nothing here needs the original NFS)
+
+Required directory layout: the Rust crate `cuvs_local` uses path dependencies on sibling
+directories, so clone into one parent directory ($ROOT) with these exact names:
+
+| dir under $ROOT | repo | branch | commit |
+|---|---|---|---|
+| `lance-dev` | github.com/lance-format/lance (also jamxia155/lance) | `dev/refresh-2026-12` | `828054d92` (= upstream main on 2026-12-21; contains #12976 allocator hooks, #13050 `merge_write_pipeline_depth`, #11835 deferred writes) |
+| `lance-cuvs-dev` | github.com/jamxia155/lance-cuvs | `dev/refresh-on-lance-cuvs-pr12-2026-12` | branch tip (this file is `tools/HANDOFF-gpu-ivf-pq-2026-12.md` on it; the tip commit adds it and `tools/run_create_index.py` on top of 5 earlier local commits, based on lance-format/lance-cuvs main `a110609` = PR #12) |
+| `cuvs-lance-local` | github.com/jamxia155/cuvs | `lance-integration-main-3144-3212-3148` | `8b1e55398` (NVIDIA/cuvs main `59521714c` + PRs #3144, #3148, #3183, #3191, #3212, #3216, #3218, merged locally) |
+
+Notes:
+- `lance-cuvs-dev` has a commit `TEMPORARY: cuvs_local: LANCE_CUVS_ENCODE_BACKEND ...`: env
+  knobs in `cuvs_local` are temporary and must become real options before any upstreaming.
+- The cuVS PRs are open drafts on NVIDIA/cuvs; this branch is a local integration of them.
+  PR #3117 is superseded: ignore it.
+- The three cuVS-side facts that matter: C struct `cuvsIvfPqIndexParams` is 80 bytes in the
+  merged tree (assignment fields at 56-72, `encode_backend` at 72); serialization version 6.
+- Uncommitted instrumentation (raw-scan counters in `backend.rs`/`lance_hooks.rs`) was NOT
+  pushed and is not needed.
+- The old build-all.sh/env-local.sh helper scripts and SETUP.md are not in any repo; section 4 reproduces what they do.
+
+## 4. Build (order matters; pylance LAST)
+
+Run as root in the container; `export HOME=/root` for builds (the toolchain lives there).
+
+1. Toolchain: `apt install -y git gh` (and build essentials), Rust via rustup, `cargo
+   install just`, `uv`, Miniconda at `$ROOT/miniconda3`.
+2. Conda env `cuvs-cu134` from
+   `$ROOT/cuvs-lance-local/conda/environments/all_cuda-134_arch-x86_64.yaml`
+   (`conda env create --name cuvs-cu134 -f <yaml>`; accept the conda TOS first).
+3. cuVS (inside `conda activate cuvs-cu134`), from `$ROOT/cuvs-lance-local`:
+   ```
+   export INSTALL_PREFIX=$PWD/install PARALLEL_LEVEL=$(nproc)
+   ./build.sh libcuvs --gpu-arch="90-real" \
+     --cmake-args="\"-Drtcx_DIR=rtcx_DIR-NOTFOUND -DCMAKE_FIND_NO_INSTALL_PREFIX=ON\""
+   cp -f cpp/build/_deps/rmm-build/librmm.so install/lib/
+   ```
+   The rmm copy is required (cuVS main pins a newer rmm than the conda env). Grep the log
+   for `CMake Error`. A rebuild after an earlier install may need `zstd_DIR` in
+   `cpp/build/CMakeCache.txt` pointed at `install/lib/cmake/zstd`.
+4. Python env: create a venv (`$ROOT/shared-venv`, Python 3.12), then from `lance-cuvs-dev`:
+   `uv sync --group dev --active --inexact`. (This installs a PyPI pylance; step 6 replaces it.)
+5. `cuvs_local` backend (maturin develop in `lance-cuvs-dev/backends/cuvs_local`), with the
+   cuVS install visible to CMake: `CMAKE_PREFIX_PATH=$ROOT/cuvs-lance-local/install`,
+   `cuvs_DIR` likewise, `CUVS_LOCAL_INSTALL_PREFIX=$ROOT/cuvs-lance-local/install`,
+   cmake on PATH, `CARGO_TARGET_DIR` under /tmp (not NFS). About 5-6 min.
+6. pylance from `lance-dev/python`: `maturin develop --release` with
+   `CARGO_TARGET_DIR=/tmp/lance-target CARGO_PROFILE_RELEASE_INCREMENTAL=true
+   RUSTFLAGS="-C target-cpu=x86-64-v2"` and `env -u CONDA_PREFIX`. It took 8 min here.
+   If you skip it, `create_index` will not know `merge_write_pipeline_depth`.
+7. Check: the venv's `import lance` must come from `lance-dev/python/python/lance`, and the
+   backend must map `cuvs-lance-local/install/lib/libcuvs.so` / `libcuvs_c.so`.
+
+## 5. Running the cuVS-local backend
+
+Select the backend with `LANCE_CUVS_BACKEND=cu12-local`. At run time preload, in this
+order: `$ROOT/cuvs-lance-local/install/lib/librmm.so`, then the conda env's
+`libssl.so.3` and `libcrypto.so.3` (`$ROOT/miniconda3/envs/cuvs-cu134/lib/`). Without the
+rmm preload the import fails with `undefined symbol: _ZN3rmm9_RMM_27_223available_device_memoryEv`.
+The run was `LD_PRELOAD="<conda libssl> <conda libcrypto> <install rmm>" ... python x.py`.
+
+Pass `accelerator="cuvs"` to `LanceDataset.create_index`. Python kwargs that matter:
+`cuvs_direct_io=True` (O_DIRECT reads; required for the read hook), `cuvs_batch_size`
+(default 131072 rows), `merge_write_pipeline_depth` (default 0; deferred merge writes).
+
+Environment of the 15M runs (the 1B best run's set is in section 7):
+```
+GLIBC_TUNABLES=glibc.malloc.hugetlb=1   LANCE_LOG=info
+LANCE_CUVS_LANCE_HOOKS=read,decode      LANCE_CUVS_PINNED_POOL_GIB=24
+LANCE_CUVS_ENCODE_BACKEND=tensor3       LANCE_CUVS_RMM_POOL=90,90
+LANCE_IO_THREADS=32
+```
+(`LANCE_CUVS_PREPARE_WORKERS` and `..._SCAN_FRAGMENT_READAHEAD` were set to 8 and 64 but are
+not read by the dev `cuvs_local` backend: I found no reference to them.)
+Other `cuvs_local` knobs: `LANCE_CUVS_ASSIGNMENT=exhaustive|ivf` (+ `_N_LISTS`, `_N_PROBES`,
+`_KMEANS_N_ITERS`), `LANCE_CUVS_ENCODE_BACKEND=baseline|simt|tensor|tensor3` (`tensor*`
+need pq_len = dim/num_sub_vectors in {8,16,24,32}; `simt` needs 1..32).
+`LANCE_CUVS_PINNED_POOL_GIB` is required by the hooks; hooks need a lance tree with #12976.
+
+Use the committed harness `tools/run_create_index.py` in `lance-cuvs-dev` (it has `--cuvs-direct-io`, `--merge-write-pipeline-depth`, `--cuvs-batch-size`, `--no-cuda-warmup`; verified: 15M, depth 8, 67.58 s, same hook counts), e.g.
+`LANCE_CUVS_BACKEND=cu12-local LANCE_LOG=info python tools/run_create_index.py --dataset <real copy> --accelerator cuvs --metric cosine --num-sub-vectors 256 --num-partitions 3755 --sample-rate 256 --cuvs-direct-io --merge-write-pipeline-depth 8`.
+The equivalent inline version:
+```python
+import lance, ctypes, lance_cuvs, time
+ds = lance.dataset("/path/to/real/copy.lance")        # NOT a shallow clone
+lance_cuvs._backend()
+# create the CUDA context before timing: load libcudart from /proc/self/maps, call cudaFree(0)
+t = time.perf_counter()
+ds.create_index("vector", index_type="IVF_PQ", metric="cosine", num_sub_vectors=256,
+    num_bits=8, num_partitions=3755, sample_rate=256, replace=True, accelerator="cuvs",
+    cuvs_direct_io=True, merge_write_pipeline_depth=0)   # or 8
+print(time.perf_counter() - t)
+```
+Look for these log lines: `cuVS transform staged N batches in place and M by copy` and
+`Lance loans: R read, D decode, X declined`.
+
+## 6. Results so far (15.4M rows, one run each, H100)
+
+Dataset: 15,380,795 rows, 16 fragments of 1M rows, 2048-dim f32, data file format v2.0
+(256 byte-sized pages of about 31 MiB per fragment). It lived at
+`datasets/coyo-ve-qwen3vl-2048/base.lance` (119 GB, internal; not available elsewhere). If
+you do not have it, a synthetic dataset with the same shape (2048-dim random f32 vectors,
+`data_storage_version="2.0"`, 1M rows per fragment) tests the same code paths; times would
+not be comparable. Copy datasets byte-for-byte to a local disk (`cp -r`, about 355 MB/s).
+
+| run | create_index | hooks |
+|---|---|---|
+| depth 0 | 69.43 s | 123 batches staged in place, 0 by copy; loans 3996 read / 123 decode / 0 declined |
+| depth 8 | 66.23 s | identical |
+
+What the times include: the CUDA context is created BEFORE the timer (cudaFree(0) on the
+backend's libcudart, as `run_create_index.py` does by default; its `--no-cuda-warmup` flag
+skips this, and GPU measurements taken before the warm-up existed were made that way, so
+the context cost, about 14 CPU-s per the script's comments, lands inside their timings. The CPU
+baseline (5720 s) used the same script with no `--accelerator` plus `--no-cuda-warmup`, which
+is a no-op there: a CPU run creates no CUDA context).
+The timed `create_index` still includes the 24 GiB pinned-pool allocation, the 90 GiB RMM
+pool and cuVS kernel loading; I did not measure how much of the 69 s that is. Compare only
+runs that treat the warm-up the same way.
+
+Conclusions and cautions:
+- Both `merge_write_pipeline_depth` values work; 3 s difference is one sample each and is
+  probably noise at this size (3755 partitions). I did not compare the resulting indexes,
+  measure memory, or get a per-phase split (the merge-stage log line was not emitted at
+  `LANCE_LOG=info`).
+- **Benchmark on a real dataset path, not a shallow clone.** A shallow clone of the same data
+  gave 0 read loans (123 decode loans); the real copy gave 3996. Likely cause is that the
+  clone's data files come through a base path; this was not isolated.
+- File format v2.0 vs v2.1 does not change whether the hooks fire. With v2.1 and a batch
+  smaller than a page (roughly cuvs_batch_size below the rows per page), lance copies the batch
+  inside a single page; that does not occur at the default batch size here.
+- Earlier 500k-row real copies (256 partitions) also gave 4/0 staged and 130 read loans.
+
+## 7. Old best 1B run (901.32 s) and what is still missing
+
+Old command environment (prototype branches; most knobs no longer exist as env vars):
+```
+GLIBC_TUNABLES=glibc.malloc.hugetlb=1 LANCE_CUVS_TRANSFORM_OVERLAP=1 LANCE_CUVS_REGISTRATION_CACHE=0
+LANCE_CUVS_DIRECT_IO=1 LANCE_CUVS_SCAN_WINDOW_GIB=8 LANCE_CUVS_PREPARE_WORKERS=8
+LANCE_IS_FINITE_THREADS=32 LANCE_IO_THREADS=32 LANCE_CUVS_SCAN_FRAGMENT_READAHEAD=64
+LANCE_CUVS_RMM_POOL=90,90 LANCE_CUVS_TOP1NN_BACKEND=unfused LANCE_CUVS_ASSIGN=grouped
+LANCE_CUVS_PQ_ENCODE_BACKEND=tensor3 LANCE_CUVS_BATCH_POOL_GIB=16 LANCE_CUVS_BATCH_SLOT_MIB=1024
+LANCE_PARTITION_ARTIFACT_FLUSH_WORKERS=8 LANCE_MERGE_WRITE_PIPELINE=8
+python run_create_index.py --dataset coyo-1b.lance --accelerator cuvs --metric cosine \
+  --num-sub-vectors 256 --num-bits 8 --num-partitions 32768 --sample-rate 256
+```
+Phases then: train 65 s, shuffle 426 s (scan-bound, about 21 GB/s from a 5-drive array),
+merge 409 s (partition reads, consumer waited 274 s). The merge step went 567 s -> 409 s
+with the write pipeline; the shuffle 781 s -> 410 s with parallel flush.
+
+Mapping to the dev trees:
+- Upstream in lance main (and in `lance-dev`): `file+direct://` + whole-page reads
+  (#11901), `cuvs_direct_io` (#12797/#12827), deferred writes (#11835), the
+  `merge_write_pipeline_depth` kwarg replacing `LANCE_MERGE_WRITE_PIPELINE` (#13050),
+  sampling skip + parallel is_finite (#12001), allocator hooks (#12976), artifact flush
+  workers (default 8). `LANCE_IS_FINITE_THREADS` no longer exists (rayon pool now).
+- cuVS side: `LANCE_CUVS_PQ_ENCODE_BACKEND=tensor3` is now `LANCE_CUVS_ENCODE_BACKEND=tensor3`
+  (PRs #3216, #3218). The old batch pool is replaced by `LANCE_CUVS_PINNED_POOL_GIB` plus
+  the hooks (not tested beyond 24 GiB at 15M).
+- **Missing**: grouped coarse assignment (`LANCE_CUVS_ASSIGN=grouped`, a grouped-GEMM
+  assignment; the open cuVS assignment stack #3183/#3191/#3212 is a different algorithm) and
+  the `unfused` top-1 NN training backend. These are the largest gaps; the old shuffle went
+  781 s -> 410 s partly because of them. Also not compared: the old prepare-worker /
+  scan-readahead / scan-window behavior in `cuvs_local`.
+- Lance-side differences found by a read-only comparison against the old best commit
+  `f71fb4a02` (a model-generated report; not re-verified): tiled PQ transpose exists only
+  for aarch64 upstream; lance's own builder scan is no longer unordered
+  (`scan_in_order(false)`, unordered worker with backpressure). The second probably does not
+  affect the cuVS path (shuffle scan runs in the backend). Merge-read window planning and
+  artifact I/O capacity are upstream in a grouped form.
+
+## 8. Suggested next steps
+
+1. If a 1B dataset (`coyo-1b.lance`) is reachable, run depth 0 vs 8 with the section 5
+   environment on a real path, with peak-RSS monitoring (iostat and `top -H` were standard).
+2. Decide how to replace grouped assignment: port it, or first measure the new
+   `LANCE_CUVS_ASSIGNMENT=ivf` vs `exhaustive` at 15M.
+3. Confirm unverified items: PQ transpose tiling on x86 and unordered scan relevance.
+4. Update docs for the depth kwarg (not yet written anywhere).
+5. Ask the user before pushing anything else or opening/commenting on any PR.
+
+## 9. Gotchas
+
+- `run_local`-style preload of librmm is mandatory (section 5).
+- A pinned pool of 24 GiB worked; much smaller pools make the read/decode hooks decline.
+- Fresh containers lose `/tmp`, `/root`, CARGO_TARGET_DIR and any local dataset copy.
+- `cargo`/`cmake` builds need cmake on PATH and `CARGO_TARGET_DIR` off NFS.
+- NFS home with root squash: use `umask 000` when writing shared files.
+- Do not modify the `cuvs_26_02` backend (the published-cuVS backend); only `cuvs_local`.
+- The user's rules: no pushing/PRs/comments without explicit approval; nothing user-specific
+  (name, email) in external requests; commit author for work is James Xia.
