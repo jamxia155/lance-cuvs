@@ -145,8 +145,15 @@ runs that treat the warm-up the same way.
 Conclusions and cautions:
 - Both `merge_write_pipeline_depth` values work; 3 s difference is one sample each and is
   probably noise at this size (3755 partitions). I did not compare the resulting indexes,
-  measure memory, or get a per-phase split (the merge-stage log line was not emitted at
-  `LANCE_LOG=info`).
+  or measure memory.
+- Per-phase times now exist: `tools/run_create_index.py` prints Lance's `phase <stage> (lance): Xs`
+  lines, and `cuvs_local` logs `phase train_ivf+train_quantizer ...` (with the `cuvsIvfPqBuild`
+  share), `cuVS train sample time` and `phase shuffle ...` at `LANCE_LOG=info`. One depth-0 run on
+  the 15M copy on a container-local disk (not the 8-drive array): wall 68.68 s = train 21.59 s
+  (sample 2.69 s, cuvsIvfPqBuild 3.81 s, so about 15 s is other setup in that phase, not
+  separated yet) + shuffle 42.96 s + lance merge_partitions 3.59 s. The old prototype on the
+  array had train 9.0 s, shuffle 16.6 s, merge 6.1 s (31-33 s total), so compare only on the
+  same disk. The old merge-phase breakdown (`take_s` etc.) is not ported.
 - **Benchmark on a real dataset path, not a shallow clone.** A shallow clone of the same data
   gave 0 read loans (123 decode loans); the real copy gave 3996. Likely cause is that the
   clone's data files come through a base path; this was not isolated.
