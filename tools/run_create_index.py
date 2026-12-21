@@ -6,7 +6,10 @@ A benchmarking harness for ``LanceDataset.create_index`` with the CPU path or
 stage breakdown comes from the log lines of Lance and of the cuVS backends
 (set ``LANCE_LOG=info``), for example ``cuVS transform staged N batches in
 place and M by copy`` and ``Lance loans: R read, D decode, X declined`` from
-the ``cuvs_local`` backend.
+the ``cuvs_local`` backend. The script prints Lance's own per-stage times as
+``phase <stage> (lance): X.XXXs``, and the ``cuvs_local`` backend logs
+``phase train_ivf+train_quantizer ...``, ``phase shuffle ...`` and
+``cuVS train sample time: ...``.
 
 For ``accelerator="cuvs"`` the CUDA context is created before the timer starts,
 so its one-time setup is not charged to ``create_index``. Pass
@@ -38,6 +41,31 @@ import ctypes
 import time
 
 import lance
+
+
+class StageTimer:
+    """A ``create_index`` progress callback that prints each stage's wall time.
+
+    Lance reports ``start`` and ``complete`` events per stage (for IVF_PQ:
+    ``train_ivf``, ``train_quantizer``, ``shuffle``, ``merge_partitions``).
+    With ``accelerator="cuvs"`` the backend trains before Lance's own stages
+    run, so ``train_ivf`` and ``train_quantizer`` are near zero there; the
+    backend logs its own ``phase ...`` lines with ``LANCE_LOG=info``.
+    """
+
+    def __init__(self) -> None:
+        self._starts: dict[str, float] = {}
+
+    def __call__(self, event) -> None:
+        if event.event == "start":
+            self._starts[event.stage] = time.perf_counter()
+        elif event.event == "complete":
+            start = self._starts.pop(event.stage, None)
+            if start is not None:
+                print(
+                    f"phase {event.stage} (lance): {time.perf_counter() - start:.3f}s",
+                    flush=True,
+                )
 
 
 def warm_up_cuda_context() -> float:
@@ -127,6 +155,11 @@ def main() -> None:
         "(accelerator=cuvs only; needed for the Lance read hook)",
     )
     parser.add_argument(
+        "--no-stage-times",
+        action="store_true",
+        help="Do not print Lance's per-stage times (phase <stage> (lance): ...)",
+    )
+    parser.add_argument(
         "--no-replace",
         action="store_true",
         help=(
@@ -211,6 +244,8 @@ def main() -> None:
 
     print(f"create_index kwargs: {kwargs}")
     start = time.perf_counter()
+    if not args.no_stage_times:
+        kwargs["progress_callback"] = StageTimer()
     ds.create_index(args.column, **kwargs)
     elapsed = time.perf_counter() - start
 
