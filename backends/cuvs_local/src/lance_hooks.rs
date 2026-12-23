@@ -8,7 +8,7 @@
 //! lies inside such a loan is already pinned, so [`crate::backend`] hands it to the
 //! H2D copy as it is instead of copying it into a pinned staging buffer first.
 
-use crate::cuda::{check_cuvs, enable_pinned_pool_from_env};
+use crate::cuda::{pinned_alloc, pinned_free, pinned_pool_from_env};
 use lance_core::{Error, Result};
 use lance_encoding::output_pool::{DecodeOutputAllocator, OutputBuf, set_decode_output_allocator};
 use lance_io::buffer_pool::{DirectBufAllocator, PoolBuf, set_direct_buf_allocator};
@@ -44,24 +44,19 @@ fn live() -> std::sync::MutexGuard<'static, BTreeMap<usize, usize>> {
 /// back to the heap.
 fn loan(len: usize, counter: &AtomicU64) -> Option<(NonNull<u8>, Release)> {
     let total = len.checked_add(ALIGN)?;
-    let mut raw: *mut c_void = std::ptr::null_mut();
-    if check_cuvs(
-        unsafe { cuvs_sys::cuvsRMMHostAlloc(&mut raw, total) },
-        "allocate a pinned loan for Lance",
-    )
-    .is_err()
-    {
+    let pool = pinned_pool_from_env().ok().flatten();
+    let Ok(raw) = pinned_alloc(pool, total, "allocate a pinned loan for Lance") else {
         DECLINED.fetch_add(1, Ordering::Relaxed);
         return None;
-    }
+    };
     counter.fetch_add(1, Ordering::Relaxed);
     let base = raw as usize;
     let start = base.next_multiple_of(ALIGN);
     live().insert(start, start + len);
     let release = Box::new(move || {
         live().remove(&start);
-        // The pool is never disabled, so this is valid however late it runs.
-        let _ = unsafe { cuvs_sys::cuvsRMMHostFree(base as *mut c_void, total) };
+        // The pool is never destroyed, so this is valid however late it runs.
+        pinned_free(pool, base as *mut c_void, total);
     });
     Some((NonNull::new(start as *mut u8)?, release))
 }
@@ -149,7 +144,7 @@ fn parse_hooks(config: &str) -> std::result::Result<(bool, bool), String> {
 /// `LANCE_CUVS_PINNED_POOL_GIB`; the pool must cover every loan alive at once plus the
 /// staging buffers, and a loan it cannot supply makes Lance use the heap instead.
 /// Installed once per process, before the first Lance read of the transform stage.
-pub(crate) fn install_from_env(device: i32) -> Result<()> {
+pub(crate) fn install_from_env(_device: i32) -> Result<()> {
     static RESULT: OnceLock<std::result::Result<(), String>> = OnceLock::new();
     RESULT
         .get_or_init(|| {
@@ -163,7 +158,7 @@ pub(crate) fn install_from_env(device: i32) -> Result<()> {
                         .to_owned(),
                 );
             }
-            enable_pinned_pool_from_env(device).map_err(|error| error.to_string())?;
+            pinned_pool_from_env().map_err(|error| error.to_string())?;
             if read {
                 set_direct_buf_allocator(Some(Arc::new(PinnedAllocator)));
             }
