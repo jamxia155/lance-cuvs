@@ -28,9 +28,9 @@ directories, so clone into one parent directory ($ROOT) with these exact names:
 
 | dir under $ROOT | repo | branch | commit |
 |---|---|---|---|
-| `lance-dev` | github.com/lance-format/lance (also jamxia155/lance) | `dev/refresh-2026-12` | `828054d92` (= upstream main on 2026-12-21; contains #12976 allocator hooks, #13050 `merge_write_pipeline_depth`, #11835 deferred writes) |
+| `lance-dev` | github.com/lance-format/lance (also jamxia155/lance) | `dev/refresh-2026-12` | `b84330f2a` (= upstream main on 2026-12-23; contains #12976 allocator hooks, #13050 `merge_write_pipeline_depth`, #11835 deferred writes, #13594 FullZip reuse of direct-read buffers, #13645 `MAX_READ_PADDING` = 12 KiB) |
 | `lance-cuvs-dev` | github.com/jamxia155/lance-cuvs | `dev/refresh-on-lance-cuvs-pr12-2026-12` | branch tip (this file is `tools/HANDOFF-gpu-ivf-pq-2026-12.md` on it; the tip commit adds it and `tools/run_create_index.py` on top of 5 earlier local commits, based on lance-format/lance-cuvs main `a110609` = PR #12) |
-| `cuvs-lance-local` | github.com/jamxia155/cuvs | `lance-integration-main-3144-3212-3148` | `8b1e55398` (NVIDIA/cuvs main `59521714c` + PRs #3144, #3148, #3183, #3191, #3212, #3216, #3218, merged locally) |
+| `cuvs-lance-local` | github.com/jamxia155/cuvs | `lance-integration-main-3144-3212-3148` | `59cfdc117` (NVIDIA/cuvs main + PRs #3144 at head `aeaa53c3c` (the CCCL pinned-pool-handle API), #3148, #3183, #3191, #3212, #3216, #3218, merged locally) |
 
 Notes:
 - `lance-cuvs-dev` has a commit `TEMPORARY: cuvs_local: LANCE_CUVS_ENCODE_BACKEND ...`: env
@@ -220,3 +220,32 @@ Mapping to the dev trees:
 - Do not modify the `cuvs_26_02` backend (the published-cuVS backend); only `cuvs_local`.
 - The user's rules: no pushing/PRs/comments without explicit approval; nothing user-specific
   (name, email) in external requests; commit author for work is James Xia.
+
+## 10. Update 2026-12-23 (cuVS #3144 CCCL pool, lance #13594/#13645)
+
+- **Pinned pool API changed.** cuVS #3144 now exposes handles: `cuvsPinnedMemoryPoolCreate/Alloc/Free/Destroy`
+  and `cuvsResourcesSetPinnedMemoryPool` (the old process-wide `cuvsRMMPinnedHostPoolEnable` is gone).
+  `cuvs_local` creates the pool once from `LANCE_CUVS_PINNED_POOL_GIB` (same `max` / `initial,max` syntax),
+  allocates pinned buffers and Lance loans from it, attaches it to the training resources, and logs
+  `cuVS pinned host pool created: initial .. B, max .. B, in X.XXXs`. The pool has no device affinity.
+  Exhaustion still returns an error (loans are declined, Lance falls back to the heap).
+- **Pool creation is faster** (microbench, pre-allocating 1 GiB blocks, one process per config, this H100 node): initial 8 GiB
+  3.0 s old -> 0.8-1.4 s new; 24 GiB 8.3 s old -> 2.4-4.1 s new; growing past the initial size no longer
+  stalls (old: one allocation took about 4 s). Plain `cudaHostAlloc` is about 0.64 s per GiB.
+- **Read loans report their capacity** (`PoolBuf::with_capacity`), so Lance can keep a direct read as a
+  FullZip page without copying it (v2.1+ files only; the COYO dataset is v2.0 until you rewrite it).
+  The pool only guarantees 256-byte alignment (measured: blocks are 512-byte multiples, 4 KiB-aligned
+  only while every request is a multiple of 4096), so a loan carries up to 4 KiB of tail slack;
+  lance #13645 raised the reuse bound to 12 KiB to cover exactly that. Needs lance with #13645.
+- **15M runs, same H100 node** (`LANCE_CUVS_PINNED_POOL_GIB=0,32`, hooks read+decode, depth 8, v2.0 and a
+  v2.2 rewrite of the same data): 54-55 s wall for both formats and 24 GiB (56.4 s) alike; train phase
+  7-9 s (was 21.6 s with the old pool), shuffle 43.5-44.2 s, lance merge 2.6-3.5 s. Staged 123 in place / 0 by copy;
+  loans 3996 read (v2.0) or 1892 read (v2.2), 123 decode, 0 declined. The shuffle moves about 126 GB in
+  44 s (about 3 GB/s), so the 15M shuffle is limited by something other than the read copy or the disk.
+- Known remaining: the 1B shuffle slowdown (shuffle 707 s vs 458 s best, GPU about 50% busy) is not
+  investigated; candidates are listed in the earlier notes (prepare workers, scan readahead, append queue).
+- Build gotchas seen today: set `CUVS_DIR` etc. BEFORE sourcing `env-local.sh` (else `CUVS_INSTALL`
+  points at the old `cuvs/install`); after moving `lance-dev` run `cargo metadata` in
+  `backends/cuvs_local` to refresh `Cargo.lock` (the build uses `--locked`); standalone C and Rust
+  cuVS tests need `LD_PRELOAD=<install>/lib/librmm.so`, `CMAKE_PREFIX_PATH=<install>` and
+  `LIBRARY_PATH=/usr/local/cuda-13.4/lib64`.
