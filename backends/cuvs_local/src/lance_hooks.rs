@@ -41,8 +41,9 @@ fn live() -> std::sync::MutexGuard<'static, BTreeMap<usize, usize>> {
 
 /// A pool loan of `len` bytes aligned to [`ALIGN`], or `None` when the pool cannot
 /// supply it (cuVS fails the allocation when the pool is exhausted), so Lance falls
-/// back to the heap.
-fn loan(len: usize, counter: &AtomicU64) -> Option<(NonNull<u8>, Release)> {
+/// back to the heap. Also returns the capacity: the bytes the pool block holds from the
+/// aligned start, which exceed `len` by the slack left by the alignment.
+fn loan(len: usize, counter: &AtomicU64) -> Option<(NonNull<u8>, usize, Release)> {
     let total = len.checked_add(ALIGN)?;
     let pool = pinned_pool_from_env().ok().flatten();
     let Ok(raw) = pinned_alloc(pool, total, "allocate a pinned loan for Lance") else {
@@ -58,7 +59,7 @@ fn loan(len: usize, counter: &AtomicU64) -> Option<(NonNull<u8>, Release)> {
         // The pool is never destroyed, so this is valid however late it runs.
         pinned_free(pool, base as *mut c_void, total);
     });
-    Some((NonNull::new(start as *mut u8)?, release))
+    Some((NonNull::new(start as *mut u8)?, base + total - start, release))
 }
 
 /// Whether `values` lies entirely inside a live pinned loan.
@@ -106,16 +107,17 @@ struct PinnedAllocator;
 // uninstalled.
 unsafe impl DirectBufAllocator for PinnedAllocator {
     fn alloc(&self, len: usize) -> Option<PoolBuf> {
-        let (ptr, release) = loan(len, &READ_LOANS)?;
-        // SAFETY: see the impl-level comment.
-        Some(unsafe { PoolBuf::new(ptr, release) })
+        let (ptr, capacity, release) = loan(len, &READ_LOANS)?;
+        // SAFETY: see the impl-level comment; `capacity` is what the block holds from `ptr`.
+        // Reporting it lets Lance reuse a read as a FullZip page without a copy (lance #13594).
+        Some(unsafe { PoolBuf::with_capacity(ptr, capacity, release) })
     }
 }
 
 // SAFETY: as for `DirectBufAllocator` above; 4096 also meets the 64-byte requirement.
 unsafe impl DecodeOutputAllocator for PinnedAllocator {
     fn alloc(&self, len: usize) -> Option<OutputBuf> {
-        let (ptr, release) = loan(len, &DECODE_LOANS)?;
+        let (ptr, _capacity, release) = loan(len, &DECODE_LOANS)?;
         // SAFETY: see the impl-level comment.
         Some(unsafe { OutputBuf::new(ptr, release) })
     }
