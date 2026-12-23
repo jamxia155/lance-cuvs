@@ -12,6 +12,7 @@ use std::borrow::Cow;
 use std::marker::PhantomData;
 use std::ptr;
 use std::sync::{Mutex, OnceLock, mpsc};
+use std::time::Instant;
 
 use std::ffi::{CStr, c_char, c_uint, c_void};
 
@@ -74,6 +75,19 @@ impl Resources {
             "create cuVS resources",
         )?;
         Ok(Self(handle))
+    }
+
+    /// Makes cuVS's own pinned host allocations on these resources draw from the
+    /// pinned pool (`LANCE_CUVS_PINNED_POOL_GIB`), which then also bounds them. A
+    /// no-op without the variable.
+    pub(crate) fn use_pinned_pool(&self) -> Result<()> {
+        if let Some(pool) = pinned_pool_from_env()? {
+            check_cuvs(
+                unsafe { cuvs_sys::cuvsResourcesSetPinnedMemoryPool(self.0, pool) },
+                "attach the pinned host pool to the cuVS resources",
+            )?;
+        }
+        Ok(())
     }
 
     pub(crate) fn get_cuda_stream(&self) -> Result<RawStream> {
@@ -367,21 +381,51 @@ impl<T: DlElement> Drop for DeviceTensor<T> {
     }
 }
 
-/// Pinned host memory from `cuvsRMMHostAlloc`: carved from the pinned pool when
-/// `LANCE_CUVS_PINNED_POOL_GIB` enabled one (see [`enable_pinned_pool_from_env`]),
-/// otherwise one `cudaHostAlloc` per buffer.
+/// Allocates `bytes` of pinned host memory: carved from `pool` when there is one
+/// (see [`pinned_pool_from_env`]), otherwise one `cudaHostAlloc`.
+pub(crate) fn pinned_alloc(
+    pool: Option<cuvs_sys::cuvsPinnedMemoryPool_t>,
+    bytes: usize,
+    what: &str,
+) -> Result<*mut c_void> {
+    let mut raw = ptr::null_mut();
+    let status = match pool {
+        Some(pool) => unsafe { cuvs_sys::cuvsPinnedMemoryPoolAlloc(pool, &mut raw, bytes) },
+        None => unsafe { cuvs_sys::cuvsRMMHostAlloc(&mut raw, bytes) },
+    };
+    check_cuvs(status, what)?;
+    Ok(raw)
+}
+
+/// Returns memory from [`pinned_alloc`]; `pool` and `bytes` must be what it got.
+pub(crate) fn pinned_free(
+    pool: Option<cuvs_sys::cuvsPinnedMemoryPool_t>,
+    ptr: *mut c_void,
+    bytes: usize,
+) {
+    let _ = match pool {
+        Some(pool) => unsafe { cuvs_sys::cuvsPinnedMemoryPoolFree(pool, ptr, bytes) },
+        None => unsafe { cuvs_sys::cuvsRMMHostFree(ptr, bytes) },
+    };
+}
+
+/// Pinned host memory from the pinned pool when `LANCE_CUVS_PINNED_POOL_GIB`
+/// created one (see [`pinned_pool_from_env`]), otherwise one `cudaHostAlloc` per
+/// buffer.
 pub(crate) struct PinnedHostBuffer<T> {
     ptr: *mut T,
     len: usize,
     bytes: usize,
+    pool: Option<cuvs_sys::cuvsPinnedMemoryPool_t>,
 }
 
 impl<T: DlElement> PinnedHostBuffer<T> {
     pub(crate) fn try_new(len: usize) -> Result<Self> {
         let bytes = tensor_bytes::<T>(&[len])?;
-        let mut raw = ptr::null_mut();
-        check_cuvs(
-            unsafe { cuvs_sys::cuvsRMMHostAlloc(&mut raw, bytes) },
+        let pool = pinned_pool_from_env()?;
+        let raw = pinned_alloc(
+            pool,
+            bytes,
             "allocate pinned host buffer (is LANCE_CUVS_PINNED_POOL_GIB large enough?)",
         )?;
         let ptr = raw.cast::<T>();
@@ -389,7 +433,12 @@ impl<T: DlElement> PinnedHostBuffer<T> {
         for offset in 0..len {
             unsafe { ptr.add(offset).write(T::default()) };
         }
-        Ok(Self { ptr, len, bytes })
+        Ok(Self {
+            ptr,
+            len,
+            bytes,
+            pool,
+        })
     }
 
     fn check_len(&self, len: usize) -> Result<()> {
@@ -413,7 +462,7 @@ impl<T: DlElement> PinnedHostBuffer<T> {
 
 impl<T> Drop for PinnedHostBuffer<T> {
     fn drop(&mut self) {
-        let _ = unsafe { cuvs_sys::cuvsRMMHostFree(self.ptr.cast(), self.bytes) };
+        pinned_free(self.pool, self.ptr.cast(), self.bytes);
     }
 }
 
@@ -611,29 +660,34 @@ fn parse_pinned_pool_config(config: &str) -> std::result::Result<(usize, usize),
     }
 }
 
-/// Enables cuVS's pinned host pool (`cuvsRMMPinnedHostPoolEnable`, cuVS #3144)
-/// when `LANCE_CUVS_PINNED_POOL_GIB` is set; without it pinned buffers are
-/// allocated one `cudaHostAlloc` at a time. The pool is process-wide and belongs
-/// to the device current at the first call, so this assumes a single GPU. It is
-/// enabled once: cuVS refuses to (re)enable it while any `cuvsRMMHostAlloc`
-/// allocation is outstanding, and exhausting it makes later allocations fail
-/// rather than fall back, so size it for every pinned buffer alive at once.
-pub(crate) fn enable_pinned_pool_from_env(device: i32) -> Result<()> {
-    static RESULT: OnceLock<std::result::Result<(), String>> = OnceLock::new();
+/// Creates the pinned host pool (`cuvsPinnedMemoryPoolCreate`, cuVS #3144) once,
+/// when `LANCE_CUVS_PINNED_POOL_GIB` is set, and returns its handle; without the
+/// variable pinned buffers are allocated one `cudaHostAlloc` at a time. The pool
+/// is not tied to a device and is usable from any thread. Exhausting it makes
+/// later allocations fail rather than fall back, so size it for every pinned
+/// buffer alive at once. Creation (which pre-allocates `initial`) is timed and
+/// logged.
+pub(crate) fn pinned_pool_from_env() -> Result<Option<cuvs_sys::cuvsPinnedMemoryPool_t>> {
+    static RESULT: OnceLock<std::result::Result<Option<cuvs_sys::cuvsPinnedMemoryPool_t>, String>> =
+        OnceLock::new();
     RESULT
         .get_or_init(|| {
             let Ok(value) = std::env::var("LANCE_CUVS_PINNED_POOL_GIB") else {
-                return Ok(());
+                return Ok(None);
             };
             let (initial, max) = parse_pinned_pool_config(&value)?;
-            let _device = DeviceGuard::select(device).map_err(|error| error.to_string())?;
+            let mut pool: cuvs_sys::cuvsPinnedMemoryPool_t = 0;
+            let start = Instant::now();
             check_cuvs(
-                unsafe { cuvs_sys::cuvsRMMPinnedHostPoolEnable(initial, max) },
-                "enable the pinned host pool",
+                unsafe { cuvs_sys::cuvsPinnedMemoryPoolCreate(&mut pool, initial, max) },
+                "create the pinned host pool",
             )
             .map_err(|error| error.to_string())?;
-            log::info!("cuVS pinned host pool enabled: initial {initial} B, max {max} B");
-            Ok(())
+            log::info!(
+                "cuVS pinned host pool created: initial {initial} B, max {max} B, in {:.3}s",
+                start.elapsed().as_secs_f64()
+            );
+            Ok(Some(pool))
         })
         .clone()
         .map_err(Error::invalid_input)
