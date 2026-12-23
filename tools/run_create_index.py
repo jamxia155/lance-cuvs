@@ -38,6 +38,7 @@ Example:
 
 import argparse
 import ctypes
+import resource
 import time
 
 import lance
@@ -243,13 +244,21 @@ def main() -> None:
         print(f"CUDA warm-up (context creation, untimed): {seconds:.2f}s")
 
     print(f"create_index kwargs: {kwargs}")
+    usage_before = resource.getrusage(resource.RUSAGE_SELF)
     start = time.perf_counter()
     if not args.no_stage_times:
         kwargs["progress_callback"] = StageTimer()
     ds.create_index(args.column, **kwargs)
     elapsed = time.perf_counter() - start
+    usage = resource.getrusage(resource.RUSAGE_SELF)
 
     print(f"\ncreate_index wall time: {elapsed:.2f}s")
+    print(
+        f"process during create_index: user {usage.ru_utime - usage_before.ru_utime:.1f}s, "
+        f"system {usage.ru_stime - usage_before.ru_stime:.1f}s, "
+        f"minor page faults {usage.ru_minflt - usage_before.ru_minflt}, "
+        f"major {usage.ru_majflt - usage_before.ru_majflt}, max RSS {usage.ru_maxrss / 1048576:.1f} GiB"
+    )
     print(f"accelerator: {args.accelerator or 'none (CPU path)'}")
 
     if trace_guard is not None:
