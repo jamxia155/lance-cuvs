@@ -854,13 +854,22 @@ pub async fn assign_ivf_pq_to_artifact(
     }
     lance_hooks::install_from_env(trained.compute_stream.device())?;
     let code_width = trained.pq_code_width();
-    let artifact = PartitionArtifactBuilder::try_new(
+    let mut artifact = PartitionArtifactBuilder::try_new(
         artifact_uri,
         trained.num_partitions,
         code_width,
         storage_options,
     )
     .await?;
+    // TEMP: experiment knob; replace with a real lance-cuvs option before upstreaming.
+    if let Some(rows) = std::env::var("LANCE_PARTITION_ARTIFACT_BUCKET_BUFFER_ROWS")
+        .ok()
+        .and_then(|value| value.parse::<usize>().ok())
+        .and_then(std::num::NonZeroUsize::new)
+    {
+        log::info!("TEMP partition artifact bucket buffer rows: {rows}");
+        artifact = artifact.with_bucket_buffer_rows(rows)?;
+    }
     let (prepared_tx, prepared_rx) = mpsc::channel(available_workers(4));
     let (output_tx, output_rx) = mpsc::channel(TRANSFORM_SLOTS);
     let (recycle_tx, recycle_rx) = mpsc::channel(TRANSFORM_SLOTS);
