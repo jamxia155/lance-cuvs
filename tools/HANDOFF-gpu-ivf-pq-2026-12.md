@@ -85,7 +85,10 @@ The run was `LD_PRELOAD="<conda libssl> <conda libcrypto> <install rmm>" ... pyt
 
 Pass `accelerator="cuvs"` to `LanceDataset.create_index`. Python kwargs that matter:
 `cuvs_direct_io=True` (O_DIRECT reads; required for the read hook), `cuvs_batch_size`
-(default 131072 rows), `merge_write_pipeline_depth` (default 0; deferred merge writes).
+(default 131072 rows), `merge_write_pipeline_depth` (default 0; deferred merge writes),
+`cuvs_bucket_buffer_rows` (rows staged per artifact bucket; default is the writer's 32768;
+larger values give the merge fewer, larger ranges to read at the cost of staging memory;
+needs a lance build that has `cuvs_bucket_buffer_rows`, lance PR #14112).
 
 Environment of the 15M runs (the 1B best run's set is in section 7):
 ```
@@ -101,7 +104,7 @@ Other `cuvs_local` knobs: `LANCE_CUVS_ASSIGNMENT=exhaustive|ivf` (+ `_N_LISTS`, 
 need pq_len = dim/num_sub_vectors in {8,16,24,32}; `simt` needs 1..32).
 `LANCE_CUVS_PINNED_POOL_GIB` is required by the hooks; hooks need a lance tree with #12976.
 
-Use the committed harness `tools/run_create_index.py` in `lance-cuvs-dev` (it has `--cuvs-direct-io`, `--merge-write-pipeline-depth`, `--cuvs-batch-size`, `--no-cuda-warmup`; verified: 15M, depth 8, 67.58 s, same hook counts), e.g.
+Use the committed harness `tools/run_create_index.py` in `lance-cuvs-dev` (it has `--cuvs-direct-io`, `--merge-write-pipeline-depth`, `--cuvs-batch-size`, `--cuvs-bucket-buffer-rows`, `--no-cuda-warmup`; verified: 15M, depth 8, 67.58 s, same hook counts), e.g.
 `LANCE_CUVS_BACKEND=cu12-local LANCE_LOG=info python tools/run_create_index.py --dataset <real copy> --accelerator cuvs --metric cosine --num-sub-vectors 256 --num-partitions 3755 --sample-rate 256 --cuvs-direct-io --merge-write-pipeline-depth 8`.
 The equivalent inline version:
 ```python

@@ -150,6 +150,15 @@ def main() -> None:
         "accelerator=cuvs (default 131072)",
     )
     parser.add_argument(
+        "--cuvs-bucket-buffer-rows",
+        type=int,
+        default=None,
+        help="create_index(cuvs_bucket_buffer_rows=N): rows staged per bucket by "
+        "the artifact writer with accelerator=cuvs (default: the writer's "
+        "32768); larger values give the merge fewer, larger ranges to read at "
+        "the cost of staging memory",
+    )
+    parser.add_argument(
         "--cuvs-direct-io",
         action="store_true",
         help="create_index(cuvs_direct_io=True): read the dataset with O_DIRECT "
@@ -192,7 +201,11 @@ def main() -> None:
     args = parser.parse_args()
 
     if args.accelerator != "cuvs":
-        for name in ("cuvs_batch_size", "cuvs_direct_io"):
+        for name in (
+            "cuvs_batch_size",
+            "cuvs_bucket_buffer_rows",
+            "cuvs_direct_io",
+        ):
             if getattr(args, name):
                 parser.error(f"--{name.replace('_', '-')} needs --accelerator cuvs")
 
@@ -236,6 +249,8 @@ def main() -> None:
         kwargs["merge_write_pipeline_depth"] = args.merge_write_pipeline_depth
     if args.cuvs_batch_size is not None:
         kwargs["cuvs_batch_size"] = args.cuvs_batch_size
+    if args.cuvs_bucket_buffer_rows is not None:
+        kwargs["cuvs_bucket_buffer_rows"] = args.cuvs_bucket_buffer_rows
     if args.cuvs_direct_io:
         kwargs["cuvs_direct_io"] = True
 
