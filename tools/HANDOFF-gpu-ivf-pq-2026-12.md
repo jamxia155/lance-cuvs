@@ -28,8 +28,8 @@ directories, so clone into one parent directory ($ROOT) with these exact names:
 
 | dir under $ROOT | repo | branch | commit |
 |---|---|---|---|
-| `lance-dev` | github.com/lance-format/lance (also jamxia155/lance) | `dev/refresh-2026-12` | `b84330f2a` (= upstream main on 2026-12-23; contains #12976 allocator hooks, #13050 `merge_write_pipeline_depth`, #11835 deferred writes, #13594 FullZip reuse of direct-read buffers, #13645 `MAX_READ_PADDING` = 12 KiB) |
-| `lance-cuvs-dev` | github.com/jamxia155/lance-cuvs | `dev/refresh-on-lance-cuvs-pr12-2026-12` | branch tip (this file is `tools/HANDOFF-gpu-ivf-pq-2026-12.md` on it; the tip commit adds it and `tools/run_create_index.py` on top of 5 earlier local commits, based on lance-format/lance-cuvs main `a110609` = PR #12) |
+| `lance-dev` | github.com/lance-format/lance (also jamxia155/lance) | `dev/refresh-2026-12` | `d4225fa9c` (= upstream main on 2026-12-29; contains #12976 allocator hooks, #13050 `merge_write_pipeline_depth`, #11835 deferred writes, #13594 FullZip reuse of direct-read buffers, #13645 `MAX_READ_PADDING` = 12 KiB, #13954 `with_bucket_buffer_rows`, #14031 `local_writer_thread` storage option, #14112 `cuvs_bucket_buffer_rows`; see section 11) |
+| `lance-cuvs-dev` | github.com/jamxia155/lance-cuvs | `dev/refresh-on-lance-cuvs-pr12-2026-12` | branch tip (this file is `tools/HANDOFF-gpu-ivf-pq-2026-12.md` on it; rebased 2026-12-29 onto lance-format/lance-cuvs main `14228023c` = PR #13, which includes PR #12; 16 dev-only commits, all `cuvs_local`/`tools`, never for upstream) |
 | `cuvs-lance-local` | github.com/jamxia155/cuvs | `lance-integration-main-3144-3212-3148` | `59cfdc117` (NVIDIA/cuvs main + PRs #3144 at head `aeaa53c3c` (the CCCL pinned-pool-handle API), #3148, #3183, #3191, #3212, #3216, #3218, merged locally) |
 
 Notes:
@@ -88,7 +88,8 @@ Pass `accelerator="cuvs"` to `LanceDataset.create_index`. Python kwargs that mat
 (default 131072 rows), `merge_write_pipeline_depth` (default 0; deferred merge writes),
 `cuvs_bucket_buffer_rows` (rows staged per artifact bucket; default is the writer's 32768;
 larger values give the merge fewer, larger ranges to read at the cost of staging memory;
-needs a lance build that has `cuvs_bucket_buffer_rows`, lance PR #14112).
+lance PR #14112, merged, so `lance-dev` has it; the `cuvs_local` backend takes
+`bucket_buffer_rows` in `build_ivf_pq_artifact`, mirroring lance-cuvs #13 for `cuvs_26_02`).
 
 Environment of the 15M runs (the 1B best run's set is in section 7):
 ```
@@ -252,3 +253,32 @@ Mapping to the dev trees:
   `backends/cuvs_local` to refresh `Cargo.lock` (the build uses `--locked`); standalone C and Rust
   cuVS tests need `LD_PRELOAD=<install>/lib/librmm.so`, `CMAKE_PREFIX_PATH=<install>` and
   `LIBRARY_PATH=/usr/local/cuda-13.4/lib64`.
+
+## 11. Update 2026-12-29 (lance #13954/#14031/#14112, lance-cuvs #13, fresh container)
+
+- **`lance-dev` has no dev-only commits left.** `dev/refresh-2026-12` is plain upstream main (`d4225fa9c`). Merged since
+  section 10: `with_bucket_buffer_rows` (#13954), the dedicated-thread `LocalWriter` sink (#14031), and the
+  `cuvs_bucket_buffer_rows` kwarg (#14112).
+- **lance-cuvs dev branch rebased** onto main `14228023c` (lance-cuvs #13). #12 (`file+direct` registry, no `direct_io`
+  flag) was already mirrored in `cuvs_local`. #13 is now mirrored too: `bucket_buffer_rows` in `build_ivf_pq_artifact`,
+  plus the `StorageRegistry` / `lance_io::storage` rename that `python.rs` needs against current Lance. The harness has
+  `--cuvs-bucket-buffer-rows`. The `LANCE_PARTITION_ARTIFACT_BUCKET_BUFFER_ROWS` TEMP env knob is not on this branch.
+- **`local_writer_thread` is a storage option, not an env var.** In merged #14031 it is read from the dataset's storage
+  options (`{"local_writer_thread": "true"}`, key matched case-insensitively). `grep` finds no `LANCE_LOCAL_WRITER_THREAD`
+  or `LANCE_LOCAL_WRITER_POOL_MIB` in `lance-dev` at `d4225fa9c`; an earlier PR iteration used env vars. A run that only
+  sets the env var against this tree would not enable the writer thread. `run_create_index.py` does not forward
+  `storage_options` yet.
+- **`hugetlb` differs between runs.** Section 5's environment has `GLIBC_TUNABLES=glibc.malloc.hugetlb=1`. The 1B CPU run on
+  the 64-core / 2x H100 NVL / 8x NVMe node overrode it to 0 in its script copy. Compare runs only with the same value.
+- **Building in a container without `/usr/bin/python3.12`.** `shared-venv/bin/python` is a symlink to it, so the venv
+  is unusable there. What worked: `conda create -p /tmp/py312 -c conda-forge python=3.12 pyarrow numpy pytest pip`, then
+  `maturin build --release --auditwheel skip -i /tmp/py312/bin/python -o <wheels>` for `backends/cuvs_local` (9.5 min, env as
+  in step 5 plus `LIBRARY_PATH=/usr/local/cuda/lib64`, `LIBCLANG_PATH` and
+  `BINDGEN_EXTRA_CLANG_ARGS=-I/usr/lib/gcc/x86_64-linux-gnu/13/include`) and for `lance-dev/python` (30 min clean build), then
+  `pip install` both wheels. `lance-io`/`lance` need `PROTOC`; with none installed, build one from a scratch crate depending on
+  `protobuf-src =2.1.1` and point `PROTOC` / `PROTOC_INCLUDE` at its `out/` dir. Run tests with
+  `LANCE_CUVS_BACKEND=cu12-local`, `LD_PRELOAD=<install>/lib/librmm.so <conda>/lib/libssl.so.3 <conda>/lib/libcrypto.so.3`,
+  `LD_LIBRARY_PATH=<install>/lib:<conda>/lib:/usr/local/cuda/lib64` and `PYTHONPATH=python`.
+- **Verified 2026-12-29** (H100, `lance-dev` `d4225fa9c`, `cuvs_local` at the dev tip plus the uncommitted TEMP histogram):
+  `cargo check --features python --all-targets` and `clippy -D warnings -A deprecated` pass; `pytest tests` gives 14 passed
+  (7 in `test_smoke.py`, including the bucket-buffer test).
