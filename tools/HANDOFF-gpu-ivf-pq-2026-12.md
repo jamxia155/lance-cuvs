@@ -105,7 +105,7 @@ Other `cuvs_local` knobs: `LANCE_CUVS_ASSIGNMENT=exhaustive|ivf` (+ `_N_LISTS`, 
 need pq_len = dim/num_sub_vectors in {8,16,24,32}; `simt` needs 1..32).
 `LANCE_CUVS_PINNED_POOL_GIB` is required by the hooks; hooks need a lance tree with #12976.
 
-Use the committed harness `tools/run_create_index.py` in `lance-cuvs-dev` (it has `--cuvs-direct-io`, `--merge-write-pipeline-depth`, `--cuvs-batch-size`, `--cuvs-bucket-buffer-rows`, `--no-cuda-warmup`; verified: 15M, depth 8, 67.58 s, same hook counts), e.g.
+Use the committed harness `tools/run_create_index.py` in `lance-cuvs-dev` (it has `--cuvs-direct-io`, `--merge-write-pipeline-depth`, `--cuvs-batch-size`, `--cuvs-bucket-buffer-rows`, `--storage-option`, `--no-cuda-warmup`; verified: 15M, depth 8, 67.58 s, same hook counts), e.g.
 `LANCE_CUVS_BACKEND=cu12-local LANCE_LOG=info python tools/run_create_index.py --dataset <real copy> --accelerator cuvs --metric cosine --num-sub-vectors 256 --num-partitions 3755 --sample-rate 256 --cuvs-direct-io --merge-write-pipeline-depth 8`.
 The equivalent inline version:
 ```python
@@ -266,8 +266,12 @@ Mapping to the dev trees:
 - **`local_writer_thread` is a storage option, not an env var.** In merged #14031 it is read from the dataset's storage
   options (`{"local_writer_thread": "true"}`, key matched case-insensitively). `grep` finds no `LANCE_LOCAL_WRITER_THREAD`
   or `LANCE_LOCAL_WRITER_POOL_MIB` in `lance-dev` at `d4225fa9c`; an earlier PR iteration used env vars. A run that only
-  sets the env var against this tree would not enable the writer thread. `run_create_index.py` does not forward
-  `storage_options` yet.
+  sets the env var against this tree would not enable the writer thread. Use
+  `tools/run_create_index.py --storage-option local_writer_thread=true` (repeatable `KEY=VALUE`, passed to
+  `lance.dataset(storage_options=...)`; an invalid value fails at dataset open). Checked 2026-12-29 on the H100 with
+  `accelerator="cuvs"` (`cuvs_local`, 6M x 128, 1024 partitions): with the flag up to 75 `lance-local-writer` threads were
+  alive during `create_index`, without it none; which stage (artifact buckets or merge) owns them was not distinguished,
+  and the 4 s runs say nothing about speed.
 - **`hugetlb` differs between runs.** Section 5's environment has `GLIBC_TUNABLES=glibc.malloc.hugetlb=1`. The 1B CPU run on
   the 64-core / 2x H100 NVL / 8x NVMe node overrode it to 0 in its script copy. Compare runs only with the same value.
 - **Building in a container without `/usr/bin/python3.12`.** `shared-venv/bin/python` is a symlink to it, so the venv

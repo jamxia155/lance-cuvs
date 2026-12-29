@@ -165,6 +165,15 @@ def main() -> None:
         "(accelerator=cuvs only; needed for the Lance read hook)",
     )
     parser.add_argument(
+        "--storage-option",
+        action="append",
+        default=[],
+        metavar="KEY=VALUE",
+        help="lance.dataset(storage_options={KEY: VALUE}); repeat for several. "
+        "The dataset's storage options also reach the cuVS backend and the "
+        "merge, e.g. --storage-option local_writer_thread=true",
+    )
+    parser.add_argument(
         "--no-stage-times",
         action="store_true",
         help="Do not print Lance's per-stage times (phase <stage> (lance): ...)",
@@ -225,8 +234,17 @@ def main() -> None:
         print(f"tracing enabled, writing to {args.trace_file}")
         trace_guard = trace_to_chrome(file=args.trace_file)
 
+    storage_options = {}
+    for item in args.storage_option:
+        key, sep, value = item.partition("=")
+        if not sep or not key:
+            parser.error(f"--storage-option needs KEY=VALUE, got {item!r}")
+        storage_options[key] = value
+
     print(f"opening dataset: {args.dataset}")
-    ds = lance.dataset(args.dataset)
+    if storage_options:
+        print(f"storage options: {storage_options}")
+    ds = lance.dataset(args.dataset, storage_options=storage_options or None)
     print(f"row count: {ds.count_rows()}")
     print(f"schema: {ds.schema}")
 
